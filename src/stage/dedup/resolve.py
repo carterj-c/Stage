@@ -5,7 +5,6 @@ from dataclasses import dataclass
 
 from stage.dedup.identity import (
     MatchKind,
-    MatchResult,
     employer_acronym,
     employer_key,
     employer_name,
@@ -127,24 +126,27 @@ def learned_employers(jobs: Sequence[Job], ambiguous: frozenset[str]) -> dict[st
 
 
 def _candidates(
-    jobs: Sequence[Job], touched: set[str], learned: Mapping[str, str]
-) -> list[set[int]]:
+    jobs: Sequence[Job], touched: set[str], learned: Mapping[str, str], *, by_link: bool
+) -> Iterator[tuple[int, int]]:
     boards = [job.board_key for job in jobs]
     fresh = [job.id in touched for job in jobs]
     blocks: dict[tuple[str, str], list[int]] = {}
     for index, job in enumerate(jobs):
-        blocks.setdefault(("company", employer_key(job.company)), []).append(index)
-        if (known := learned.get(employer_name(job.company))) is not None:
-            blocks.setdefault(("learned", known), []).append(index)
-        acronym = employer_acronym(job.company)
-        if acronym and acronym != employer_key(job.company):
-            blocks.setdefault(("company", acronym), []).append(index)
+        if not by_link:
+            company = employer_key(job.company)
+            blocks.setdefault(("company", company), []).append(index)
+            if (known := learned.get(employer_name(job.company))) is not None:
+                blocks.setdefault(("learned", known), []).append(index)
+            acronym = employer_acronym(job.company)
+            if acronym and acronym != company:
+                blocks.setdefault(("company", acronym), []).append(index)
         if job.apply_url_canonical:
             blocks.setdefault(("url", job.apply_url_canonical), []).append(index)
         named = job_opening(job)
         if named:
             blocks.setdefault(("opening", named), []).append(index)
-    later: list[set[int]] = [set() for _ in jobs]
+
+    memberships: list[list[tuple[dict[str, list[int]], bool]]] = [[] for _ in jobs]
     for key, members in blocks.items():
         by_board: dict[str, list[int]] = {}
         for index in members:
@@ -153,14 +155,20 @@ def _candidates(
         if len(by_board) < 2 and not opening:
             continue
         for index in members:
+            memberships[index].append((by_board, opening))
+
+    for index, groups in enumerate(memberships):
+        following: set[int] = set()
+        for by_board, opening in groups:
             for board, others in by_board.items():
                 if board != boards[index] or opening:
-                    later[index].update(
+                    following.update(
                         other
                         for other in others[bisect_right(others, index) :]
                         if fresh[index] or fresh[other]
                     )
-    return later
+        for other in sorted(following):
+            yield index, other
 
 
 def resolve_duplicates(
@@ -203,14 +211,8 @@ def resolve_duplicates(
             union(job.id, job.duplicate_of)
 
     touched = {job.id for job in incoming}
-    pairs = [
-        (index, other)
-        for index, following in enumerate(_candidates(jobs, touched, learned))
-        for other in sorted(following)
-    ]
-    matched: dict[tuple[int, int], MatchResult] = {}
     for by_link in (True, False):
-        for index, other in pairs:
+        for index, other in _candidates(jobs, touched, learned, by_link=by_link):
             left, right = jobs[index], jobs[other]
             left_root, right_root = find(left.id), find(right.id)
             if left_root == right_root:
@@ -220,9 +222,7 @@ def resolve_duplicates(
             )
             if shared and not _one_opening(members[left_root], members[right_root]):
                 continue
-            if (index, other) not in matched:
-                matched[index, other] = would_merge(left, right, learned)
-            match = matched[index, other]
+            match = would_merge(left, right, learned)
             if not match or (match.kind is MatchKind.URL) is not by_link:
                 continue
             if match.kind is MatchKind.URL and left.apply_url_canonical in ambiguous:
