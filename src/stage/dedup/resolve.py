@@ -157,7 +157,6 @@ def _candidates(
         for index in members:
             memberships[index].append((by_board, opening))
 
-    # Keep only the current job's candidates while preserving ranked pair order.
     for index, groups in enumerate(memberships):
         following: set[int] = set()
         for by_board, opening in groups:
